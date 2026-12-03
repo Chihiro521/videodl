@@ -33,9 +33,7 @@ def reserve_folder(root, title):
             number += 1
 
 
-def publish_file(source, target, staging_root=None, report=lambda *a, **k: None):
-    """Finish on the destination disk before exposing the final file name."""
-    target.parent.mkdir(parents=True, exist_ok=True)
+def _publish_on_volume(source, target):
     while True:
         candidate = unique_path(target)
         try:
@@ -47,15 +45,20 @@ def publish_file(source, target, staging_root=None, report=lambda *a, **k: None)
             return candidate
         except FileExistsError:
             continue
-        except OSError as exc:
-            if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
-                raise
-            # Keep the cross-disk copy outside the user's result directory.
-            parent = Path(staging_root) if staging_root is not None else target.parent.parent
-            with tempfile.TemporaryDirectory(prefix=".videodl-publish-", dir=parent) as scratch:
-                report("scratch", path=scratch)
-                temporary = Path(scratch) / target.name
-                shutil.copyfile(source, temporary)
-                finished = publish_file(temporary, target)
-            source.unlink()
-            return finished
+
+
+def publish_file(source, target, report=lambda *a, **k: None):
+    """Expose a finished file atomically, staging beside the target across volumes."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        return _publish_on_volume(source, target)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
+            raise
+    with tempfile.TemporaryDirectory(prefix=".videodl-publish-", dir=target.parent) as scratch:
+        report("scratch", path=scratch)
+        temporary = Path(scratch) / target.name
+        shutil.copyfile(source, temporary)
+        finished = _publish_on_volume(temporary, target)
+    source.unlink()
+    return finished

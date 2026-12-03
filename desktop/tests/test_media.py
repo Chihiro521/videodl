@@ -87,7 +87,7 @@ def test_title_fallback_uses_cached_html_only_for_douyin_hosts(tmp_path, monkeyp
 def test_cache_expires_evicts_and_reuses_opaque_objects(tmp_path, monkeypatch):
     import desktop.adapter
     now, calls = [0], []
-    opaque = object()
+    opaque = SimpleNamespace(identifier="asset", title="Title", source="fixture")
     class FakeAdapter:
         def __init__(self, output, report, common=True):
             pass
@@ -99,7 +99,7 @@ def test_cache_expires_evicts_and_reuses_opaque_objects(tmp_path, monkeypatch):
             return {"items": []}
         def download(self, infos, *args):
             assert infos[0] is opaque
-            return {"status": "done", "files": [{"kind": "video"}], "errors": []}
+            return {"status": "done", "files": [{"kind": "video", "item_key": media_key(opaque)}], "errors": []}
     monkeypatch.setattr(desktop.adapter, "Adapter", FakeAdapter)
     session = Session(capacity=2, clock=lambda: now[0])
     command = {"action": "parse", "url": "https://example.test/a", "output": str(tmp_path)}
@@ -144,14 +144,14 @@ def test_expired_cached_video_refresh_keeps_already_saved_cover(tmp_path, monkey
             pass
         def parse(self, url):
             calls.append(url)
-            return [len(calls)]
+            return [SimpleNamespace(identifier="asset", title="Title", source="fixture")]
         def summary(self, infos):
             return {"items": []}
         def download(self, infos, options, *args):
             requested.append(options.copy())
             if len(calls) == 1:
-                return {"status": "partial", "files": [{"kind": "cover", "path": "cover.jpg"}], "errors": ["视频：地址失效"]}
-            return {"status": "done", "files": [{"kind": "video", "path": "video.mp4"}], "errors": []}
+                return {"status": "partial", "files": [{"kind": "cover", "path": "cover.jpg", "item_key": media_key(infos[0])}], "errors": ["视频：地址失效"]}
+            return {"status": "done", "files": [{"kind": "video", "path": "video.mp4", "item_key": media_key(infos[0])}], "errors": []}
     monkeypatch.setattr(desktop.adapter, "Adapter", FakeAdapter)
     session = Session()
     command = {"action": "parse", "url": "https://example.test/a", "output": str(tmp_path)}
@@ -237,3 +237,52 @@ def test_real_selected_hls_and_dash_resolution(tmp_path, variant_server, path):
     assert result["files"][0]["format_id"] == selected
     with pytest.raises(DesktopError, match="画质"):
         adapter.download(infos, {"video": True}, format_ids={item["item_key"]: "expired-format"})
+
+
+@pytest.mark.parametrize("second_video_succeeds", [True, False])
+def test_cached_parts_retry_only_missing_files(tmp_path, media_server, monkeypatch, second_video_succeeds):
+    url = media_server[0] + "/sample.mp4"
+    adapter = Adapter(tmp_path, common=False)
+    first = adapter.parse(url)[0]
+    second = copy.deepcopy(first)
+    first.identifier, second.identifier = "part-1", "part-2"
+    second.audio_download_url = first.audio_download_url = media_server[0] + "/audio.m4a"
+    first.audio_ext = second.audio_ext = "m4a"
+    second._desktop_formats[0]["has_audio"] = False
+    keys = [media_key(first), media_key(second)]
+    formats = {key: first._desktop_formats[0]["id"] for key in keys}
+    parses = iter(([first, second], [second, first]))
+    monkeypatch.setattr(adapter, "parse", lambda url: next(parses))
+    session = Session()
+    session.adapters[False] = adapter
+    command = dict(action="parse", common=False, url=url, output=str(tmp_path))
+    events = []
+    report = lambda event, **values: events.append((event, values))
+    session.execute(command, report)
+
+    download = adapter.download
+    calls = []
+    def track(infos, options, indices, item_keys, format_ids, **kwargs):
+        calls.append((item_keys, {k for k in options if options[k]}, format_ids))
+        return download(infos, options, indices, item_keys, format_ids, **kwargs)
+    monkeypatch.setattr(adapter, "download", track)
+    fetch = adapter.fetch_media
+    def expired(info, target, audio_only=False):
+        if info.identifier == "part-2" and (len(calls) == 1 or (not audio_only and not second_video_succeeds)):
+            raise DesktopError("expired")
+        return fetch(info, target, audio_only)
+    monkeypatch.setattr(adapter, "fetch_media", expired)
+    result = session.execute(dict(command, action="download", options={"video": True, "audio": True},
+                                  indices=[0, 1], format_ids=formats, save_mode="by_work"), report)
+    assert calls[1:] == [([keys[1]], {"audio", "video"}, formats)]
+    assert result["status"] == ("done" if second_video_succeeds else "partial"), result["errors"]
+    pairs = [(f["item_key"], f["kind"]) for f in result["files"]]
+    expected = [(keys[0], "video"), (keys[0], "audio"), (keys[1], "audio")]
+    if second_video_succeeds:
+        expected.append((keys[1], "video"))
+    assert sorted(pairs) == sorted(expected)
+    assert all(Path(f["path"]).stat().st_size for f in result["files"])
+    assert all(f["format_id"] == formats[f["item_key"]] for f in result["files"] if f["kind"] == "video")
+    folders = [v["folder"] for e, v in events if e == "destination" and v["item_key"] == keys[1]]
+    assert len(folders) == 2 and folders[0] == folders[1]
+    adapter.close()
