@@ -85,13 +85,38 @@ class Session:
         kwargs = {"save_mode": command["save_mode"], "folders": dict(command.get("item_folders") or {})} if command.get("save_mode") in ("by_work", "by_type") else {}
         result = adapter.download(infos, command["options"], command.get("indices"), item_keys, command.get("format_ids"), **kwargs)
         # A cached signed resource may expire earlier than the cache's TTL.
-        completed = {f["kind"] for f in result["files"]}
-        pending = {kind: bool(enabled and kind not in completed) for kind, enabled in command["options"].items()}
-        if summary["cache_hit"] and any(pending.get(k) for k in ("video", "audio")):
-            report("progress", percent=-1, detail="媒体地址可能已失效，正在自动刷新一次")
-            infos, refreshed = parse(force=True)
-            item_keys = refreshed.get("selected_item_keys")
-            retried = adapter.download(infos, pending, command.get("indices"), item_keys, command.get("format_ids"), **kwargs)
-            result = {**retried, "files": result["files"] + retried["files"]}
-            result["status"] = "partial" if result["files"] and result["errors"] else "failed" if result["errors"] else "done"
-        return result
+        if not summary["cache_hit"]:
+            return result
+        if item_keys is None:
+            indices = command.get("indices")
+            selected = range(len(infos)) if indices is None else indices
+            item_keys = [media_key(infos[i], i) for i in selected if 0 <= i < len(infos)]
+        kinds = [k for k in ("video", "audio", "cover") if command["options"].get(k)]
+        completed = {(f["item_key"], f["kind"]) for f in result["files"]}
+        missing = {key: [k for k in kinds if (key, k) not in completed] for key in item_keys}
+        if not any(k in ("video", "audio") for pending in missing.values() for k in pending):
+            return result
+
+        report("progress", percent=-1, detail="媒体地址可能已失效，正在自动刷新一次")
+        files = list(result["files"])
+        errors = []
+        try:
+            infos, _ = parse(force=True)
+        except Exception as exc:
+            errors.append(str(exc))
+        else:
+            for key, pending in missing.items():
+                if not pending:
+                    continue
+                options = {kind: kind in pending for kind in kinds}
+                try:
+                    retry = adapter.download(infos, options, None, [key], command.get("format_ids"), **kwargs)
+                except Exception as exc:
+                    errors.append(str(exc))
+                    continue
+                files.extend(retry["files"])
+                errors.extend(retry["errors"])
+                saved = {f["kind"] for f in retry["files"] if f["item_key"] == key}
+                if not retry["errors"] and any(kind not in saved for kind in pending):
+                    errors.append("部分所选内容未能保存，请重试。")
+        return {"files": files, "errors": errors, "status": "partial" if files and errors else "failed" if errors else "done"}

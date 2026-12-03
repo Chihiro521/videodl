@@ -138,8 +138,7 @@ class Worker(QObject):
             for name in sorted(self.scratch, key=len, reverse=True):
                 scratch = Path(name).resolve()
                 owned = scratch.is_relative_to(root) or scratch.is_relative_to(cache) or (self.engine is not None and scratch.is_relative_to(self.engine.root.resolve()))
-                publishing = scratch.parent == root.parent and scratch.name.startswith(".videodl-publish-")
-                if (owned and scratch.name.startswith((".media-", ".audio-")) or publishing) and scratch.is_dir():
+                if owned and scratch.name.startswith((".media-", ".audio-", ".videodl-publish-")) and scratch.is_dir():
                     shutil.rmtree(scratch, ignore_errors=True)
             for name in self.created_folders:
                 folder = Path(name).resolve()

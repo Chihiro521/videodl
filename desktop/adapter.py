@@ -189,7 +189,7 @@ class Adapter:
             self._temporary.cleanup()
 
     def publish(self, source, target):
-        return publish_file(source, target, staging_root=self.output.parent, report=self.report)
+        return publish_file(source, target, report=self.report)
 
     def parse(self, url: str):
         from .storage import parse_links

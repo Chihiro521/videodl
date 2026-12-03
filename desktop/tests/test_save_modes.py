@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from desktop.adapter import Adapter, DesktopError, media_key
-from desktop.output import publish_file
 from desktop.tests.test_adapter import parse_fixture
 
 
@@ -19,7 +18,8 @@ def test_all_outputs_follow_save_mode_without_exposing_scratch(tmp_path, media_s
     def report(event, **values):
         if event == "scratch":
             path = Path(values["path"])
-            assert not path.is_relative_to(output)
+            if path.is_relative_to(output):
+                assert path.name.startswith(".videodl-publish-")
             scratch.append(path)
     adapter = Adapter(output, report, common=False)
     infos = parse_fixture(adapter, server)
@@ -78,7 +78,7 @@ def test_failed_download_removes_only_its_new_empty_folders(tmp_path, media_serv
 
 
 @pytest.mark.parametrize("fail_copy", [False, True])
-def test_cross_disk_publication_keeps_staging_outside_results(tmp_path, monkeypatch, fail_copy):
+def test_cross_disk_publication_needs_only_writable_destination(tmp_path, monkeypatch, fail_copy):
     import desktop.output as output_module
     source = tmp_path / "cache" / "download.mp4"
     source.parent.mkdir()
@@ -86,6 +86,15 @@ def test_cross_disk_publication_keeps_staging_outside_results(tmp_path, monkeypa
     output = tmp_path / "results"
     output.mkdir()
     target = output / "成品.mp4"
+    adapter = Adapter(output, common=False, workspace=source.parent)
+    target.write_bytes(b"existing")
+    new_target = output / "成品 (1).mp4"
+    original_mkdtemp = output_module.tempfile.mkdtemp
+    def writable_only(suffix=None, prefix=None, dir=None):
+        if Path(dir) != output:
+            raise PermissionError("parent is read-only")
+        return original_mkdtemp(suffix, prefix, dir)
+    monkeypatch.setattr(output_module.tempfile, "mkdtemp", writable_only)
     original_move = output_module.os.rename if output_module.os.name == "nt" else output_module.os.link
     def move(start, end):
         if Path(start) == source:
@@ -94,8 +103,8 @@ def test_cross_disk_publication_keeps_staging_outside_results(tmp_path, monkeypa
     monkeypatch.setattr(output_module.os, "rename" if output_module.os.name == "nt" else "link", move)
     original_copy = output_module.shutil.copyfile
     def copy_file(start, end):
-        assert not target.exists()
-        assert not Path(end).is_relative_to(output)
+        assert not new_target.exists()
+        assert Path(end).parent.parent == output
         if fail_copy:
             Path(end).write_bytes(b"partial")
             raise OSError("copy interrupted")
@@ -103,18 +112,20 @@ def test_cross_disk_publication_keeps_staging_outside_results(tmp_path, monkeypa
     monkeypatch.setattr(output_module.shutil, "copyfile", copy_file)
     if fail_copy:
         with pytest.raises(OSError, match="interrupted"):
-            publish_file(source, target)
-        assert not list(output.iterdir()) and source.is_file()
+            adapter.publish(source, target)
+        assert list(output.iterdir()) == [target] and source.is_file()
     else:
-        assert publish_file(source, target) == target
-        assert target.read_bytes() == b"finished-media" and not source.exists()
-    assert not list(tmp_path.glob(".videodl-publish-*"))
+        assert adapter.publish(source, target) == new_target
+        assert new_target.read_bytes() == b"finished-media" and not source.exists()
+    assert target.read_bytes() == b"existing"
+    assert not list(output.glob(".videodl-publish-*"))
 
 
 def test_real_download_across_local_volumes(tmp_path, media_server):
     import tempfile
-    root = Path.cwd() / "build"
-    if not root.is_dir() or root.drive.casefold() == tmp_path.drive.casefold():
+    candidates = (Path.cwd() / "build", Path("/dev/shm"))
+    root = next((path for path in candidates if path.is_dir() and path.stat().st_dev != tmp_path.stat().st_dev), None)
+    if root is None:
         pytest.skip("requires two local volumes")
     with tempfile.TemporaryDirectory(prefix="cross-volume-", dir=root) as directory:
         output = Path(directory) / "成品"
@@ -126,3 +137,23 @@ def test_real_download_across_local_volumes(tmp_path, media_server):
         assert all(Path(f["path"]).parent == output for f in result["files"])
         assert len(list(output.iterdir())) == 2
         assert not list(Path(directory).glob(".videodl-publish-*"))
+
+
+def test_cancel_cleans_only_reported_publish_directory(tmp_path, monkeypatch):
+    from desktop.process import Worker
+    monkeypatch.setenv("VIDEODL_DESKTOP_DATA", str(tmp_path / "data"))
+    output = tmp_path / "results"
+    folder = output / "视频"
+    folder.mkdir(parents=True)
+    owned = folder / ".videodl-publish-job"
+    other = folder / ".videodl-publish-other"
+    outside = tmp_path / ".videodl-publish-outside"
+    for path in (owned, other, outside):
+        path.mkdir()
+        (path / "partial.mp4").touch()
+    worker = Worker({"output": str(output)})
+    worker.scratch.update([str(owned), str(outside)])
+    worker.cancel()
+    worker._finish(-1)
+    assert not owned.exists()
+    assert other.is_dir() and outside.is_dir()
